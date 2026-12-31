@@ -1,0 +1,141 @@
+// Tess.Sqlite 纯逻辑层单元测试（tessc test，不依赖平台后端与插件清单）
+//
+// 直接 import "../src/sqlite/sqlite.tess"，覆盖结果码映射、错误消息构造与类别判定、
+// 字符串/字节转换与布局常量不变量。
+
+import "../src/sqlite/sqlite.tess" as pure;
+
+fn expect_true(cond: Bool, label: String) -> Unit {
+    if (!cond) {
+        panic(label);
+    }
+    return;
+}
+
+fn expect_eq_int(actual: Int, expected: Int, label: String) -> Unit {
+    if (actual != expected) {
+        panic(format("{}: expected {} but got {}", label, expected, actual));
+    }
+    return;
+}
+
+fn expect_eq_text(actual: &String, expected: &String, label: String) -> Unit {
+    if (actual.to_string() != expected.to_string()) {
+        panic(format("{}: expected `{}` but got `{}`", label, expected.to_string(), actual.to_string()));
+    }
+    return;
+}
+
+test "result code constants" {
+    expect_eq_int(pure::SQLITE_OK, 0, "ok");
+    expect_eq_int(pure::SQLITE_ERROR, 1, "error");
+    expect_eq_int(pure::SQLITE_BUSY, 5, "busy");
+    expect_eq_int(pure::SQLITE_LOCKED, 6, "locked");
+    expect_eq_int(pure::SQLITE_NOMEM, 7, "nomem");
+    expect_eq_int(pure::SQLITE_READONLY, 8, "readonly");
+    expect_eq_int(pure::SQLITE_IOERR, 10, "ioerr");
+    expect_eq_int(pure::SQLITE_FULL, 13, "full");
+    expect_eq_int(pure::SQLITE_CONSTRAINT, 19, "constraint");
+    expect_eq_int(pure::SQLITE_MISUSE, 21, "misuse");
+    expect_eq_int(pure::SQLITE_ROW, 100, "row");
+    expect_eq_int(pure::SQLITE_DONE, 101, "done");
+}
+
+test "kind_of_code maps base codes" {
+    let s0 = pure::kind_of_code(pure::SQLITE_BUSY);
+    let k0 = "busy";
+    expect_eq_text(&s0, &k0, "busy kind");
+    let s1 = pure::kind_of_code(pure::SQLITE_CONSTRAINT);
+    let k1 = "constraint";
+    expect_eq_text(&s1, &k1, "constraint kind");
+    let s2 = pure::kind_of_code(pure::SQLITE_NOMEM);
+    let k2 = "out of memory";
+    expect_eq_text(&s2, &k2, "nomem kind");
+    let s3 = pure::kind_of_code(pure::SQLITE_ERROR);
+    let k3 = "sqlite";
+    expect_eq_text(&s3, &k3, "generic kind");
+}
+
+test "kind_of_code masks low 8 bits" {
+    let ext: Int = pure::SQLITE_BUSY + 512;
+    let k = pure::kind_of_code(ext);
+    let ke = "busy";
+    expect_eq_text(&k, &ke, "extended busy keeps low 8 bits (5)");
+    let ext2: Int = pure::SQLITE_CONSTRAINT + 513;
+    let k2 = pure::kind_of_code(ext2);
+    let ke2 = "type mismatch";
+    expect_eq_text(&k2, &ke2, "extended code low 8 bits map to 20=type mismatch");
+    let ext3: Int = pure::SQLITE_BUSY + 1000;
+    let k3 = pure::kind_of_code(ext3);
+    let ke3 = "sqlite";
+    expect_eq_text(&k3, &ke3, "unknown low 8 bits fallback to sqlite");
+}
+
+test "error_message construction" {
+    let m = pure::error_message("busy", "database is locked");
+    let e1 = "busy: database is locked";
+    expect_eq_text(&m, &e1, "kind and detail");
+    let m2 = pure::context_error_message(pure::SQLITE_ERROR, "prepare failed");
+    let e2 = "sqlite: prepare failed (code=1)";
+    expect_eq_text(&m2, &e2, "context message");
+    let m3 = pure::code_error_message(pure::SQLITE_CONSTRAINT, "UNIQUE failed");
+    let e3 = "constraint: UNIQUE failed (code=19)";
+    expect_eq_text(&m3, &e3, "code message");
+    let empty = "";
+    let m4 = pure::code_error_message(pure::SQLITE_BUSY, empty);
+    let e4 = "busy: sqlite error (code=5)";
+    expect_eq_text(&m4, &e4, "empty detail");
+}
+
+test "error predicates agree with messages" {
+    let m = pure::closed_message("db");
+    expect_true(pure::is_closed_message(&m), "closed predicate");
+    let inv = pure::invalid_argument_message("bad");
+    let inv_kind = "invalid argument";
+    expect_true(pure::is_error_kind(&inv, &inv_kind), "invalid argument predicate");
+    let oom = pure::out_of_memory_message();
+    let oom_kind = "out of memory";
+    expect_true(pure::is_error_kind(&oom, &oom_kind), "out of memory predicate");
+    let busy = pure::context_error_message(pure::SQLITE_BUSY, "busy");
+    let busy_kind = "busy";
+    expect_true(pure::is_error_kind(&busy, &busy_kind), "busy predicate");
+    expect_true(!pure::is_closed_message(&busy), "busy is not closed");
+}
+
+test "code predicates" {
+    expect_true(pure::is_ok_code(pure::SQLITE_OK), "ok code");
+    expect_true(!pure::is_ok_code(pure::SQLITE_ERROR), "error is not ok");
+    expect_true(pure::is_row_code(pure::SQLITE_ROW), "row code");
+    expect_true(pure::is_done_code(pure::SQLITE_DONE), "done code");
+    expect_true(!pure::is_row_code(pure::SQLITE_DONE), "done is not row");
+}
+
+test "string and bytes round trip" {
+    let text = "Tess.Sqlite 数据库";
+    let bytes = pure::string_to_bytes(&text);
+    expect_eq_int(bytes.len(), text.len(), "byte length equals string length");
+    let back = pure::bytes_to_string(&bytes);
+    expect_eq_text(&back, &text, "round trip");
+}
+
+test "bytes_to_string replaces invalid sequences" {
+    var bad: [UInt8] = [];
+    bad.push(0xFF as UInt8);
+    bad.push(65 as UInt8);
+    let text = pure::bytes_to_string(&bad);
+    expect_eq_int(text.len(), 4, "replacement char 3 bytes + A");
+}
+
+test "layout invariants" {
+    expect_eq_int(pure::HANDLE_SIZE, 48, "handle size");
+    expect_eq_int(pure::HANDLE_OFF_NATIVE, 0, "native offset");
+    expect_eq_int(pure::HANDLE_OFF_KIND, 8, "kind offset");
+    expect_eq_int(pure::HANDLE_OFF_DB, 16, "db offset");
+    expect_eq_int(pure::HANDLE_OFF_OPEN, 24, "open offset");
+    expect_eq_int(pure::HANDLE_OFF_COLS, 32, "cols offset");
+    expect_eq_int(pure::HANDLE_OFF_STEPPED, 40, "stepped offset");
+    expect_true(pure::HANDLE_OFF_STEPPED + 8 <= pure::HANDLE_SIZE, "fields fit in block");
+    expect_eq_int(pure::HANDLE_KIND_DB, 1, "db kind");
+    expect_eq_int(pure::HANDLE_KIND_STMT, 2, "stmt kind");
+    expect_eq_int(pure::BIND_TRANSIENT, -1, "transient destructor");
+}

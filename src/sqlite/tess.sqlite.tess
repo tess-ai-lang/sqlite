@@ -1,0 +1,347 @@
+// Tess.Sqlite L2 插件根模块（多文件插件源码，直接维护）
+//
+// 本文件与同目录的 sqlite.tess（纯逻辑层）、win.tess / posix.tess（平台后端）、
+// db.tess（连接句柄）、stmt.tess（语句句柄）、tx.tess（事务）共同构成 L2 插件源码：
+// 作为 [lib] root 与独立 .tlb 插件库的构建入口；版本（package_version）与平台（package_platform）
+// 字面量在本文件内直接维护。
+// 平台：源码默认 import "win.tess"；POSIX 构建时由 build.ps1 在暂存目录用 posix.tess 替换 win.tess
+// 并同步 package_platform 字面量为 posix-x64。
+// 约定：
+// - 导出函数只用 FFI 安全类型（&String / &[UInt8] / String / [UInt8] / Int / Bool / Unit / Result<_, Error>）；
+// - 连接与语句句柄都是原生控制块指针（Int），由插件分配并显式 close/finalize 释放；
+// - 错误消息统一 `{kind}: {detail}`，is_<kind> 谓词与之一致；
+// - 导出 pub fn 集合与 tess.toml `[lib.exports]` 一一对应。
+
+import "sqlite.tess" as pure;
+import "db.tess" as db;
+import "stmt.tess" as stmt;
+import "tx.tess" as tx;
+
+const DEFAULT_BUSY_TIMEOUT_MS: Int = 5000;
+const PACKAGE_VERSION_TEXT: String = "0.1.0";
+
+// ---- 导出：元数据 ----
+
+/// 组件包名称。
+pub fn package_name() -> String {
+    return "tess.sqlite";
+}
+
+/// 组件包版本（本文件内直接维护）。
+pub fn package_version() -> String {
+    return PACKAGE_VERSION_TEXT;
+}
+
+/// 组件包目标平台（本文件内直接维护；POSIX 构建脚本替换该字面量）。
+pub fn package_platform() -> String {
+    return "win-x64";
+}
+
+/// SQLite 库版本字符串（如 `3.45.0`）。
+pub fn libversion() -> String {
+    return db::libversion();
+}
+
+/// SQLite 库版本号（如 3045000）。
+pub fn libversion_number() -> Int {
+    return db::libversion_number();
+}
+
+/// 默认忙等待超时（毫秒）。
+pub fn default_busy_timeout_ms() -> Int {
+    return DEFAULT_BUSY_TIMEOUT_MS;
+}
+
+// ---- 导出：错误判定 ----
+
+/// 错误消息是否属于指定类别（`{kind}: {detail}` 前缀匹配）。
+pub fn is_error_kind(message: &String, kind: &String) -> Bool {
+    return pure::is_error_kind(message, kind);
+}
+
+/// 是否为已关闭错误。
+pub fn is_closed(message: &String) -> Bool {
+    return pure::is_closed_message(message);
+}
+
+/// 是否为参数非法错误。
+pub fn is_invalid_argument(message: &String) -> Bool {
+    let kind = "invalid argument";
+    return pure::is_error_kind(message, &kind);
+}
+
+/// 是否为约束冲突（UNIQUE / NOT NULL / FOREIGN KEY / CHECK）。
+pub fn is_constraint(message: &String) -> Bool {
+    let kind = "constraint";
+    return pure::is_error_kind(message, &kind);
+}
+
+/// 是否数据库忙。
+pub fn is_busy(message: &String) -> Bool {
+    let kind = "busy";
+    return pure::is_error_kind(message, &kind);
+}
+
+/// 是否数据库被锁。
+pub fn is_locked(message: &String) -> Bool {
+    let kind = "locked";
+    return pure::is_error_kind(message, &kind);
+}
+
+/// 是否为只读数据库。
+pub fn is_read_only(message: &String) -> Bool {
+    let kind = "read-only";
+    return pure::is_error_kind(message, &kind);
+}
+
+/// 是否为 IO 错误。
+pub fn is_io(message: &String) -> Bool {
+    let kind = "io";
+    return pure::is_error_kind(message, &kind);
+}
+
+/// 是否为磁盘满。
+pub fn is_full(message: &String) -> Bool {
+    let kind = "full";
+    return pure::is_error_kind(message, &kind);
+}
+
+/// 是否为内存不足。
+pub fn is_out_of_memory(message: &String) -> Bool {
+    let kind = "out of memory";
+    return pure::is_error_kind(message, &kind);
+}
+
+/// 是否为通用 SQLite 错误。
+pub fn is_sqlite(message: &String) -> Bool {
+    let kind = "sqlite";
+    return pure::is_error_kind(message, &kind);
+}
+
+// ---- 导出：字符串/字节工具 ----
+
+/// 将字符串按 UTF-8 字节展开为字节数组。
+pub fn string_to_bytes(text: &String) -> [UInt8] {
+    return pure::string_to_bytes(text);
+}
+
+/// 将字节数组按 UTF-8 解码为字符串（非法序列替换为 U+FFFD）。
+pub fn bytes_to_string(data: &[UInt8]) -> String {
+    return pure::bytes_to_string(data);
+}
+
+// ---- 导出：连接 ----
+
+/// 打开数据库连接（默认读写 + 创建）；返回连接句柄。
+pub fn open(path: &String) -> Result<Int, Error> {
+    let flags: Int = 0;
+    return db::open(path, flags);
+}
+
+/// 打开内存数据库（`:memory:`）。
+pub fn open_memory() -> Result<Int, Error> {
+    let path = ":memory:";
+    let flags: Int = 0;
+    return db::open(&path, flags);
+}
+
+/// 按 `open_flags` 打开数据库（`OPEN_READONLY` / `OPEN_READWRITE` / `OPEN_CREATE` / `OPEN_URI` / `OPEN_MEMORY` 组合）。
+pub fn open_with_flags(path: &String, open_flags: Int) -> Result<Int, Error> {
+    return db::open(path, open_flags);
+}
+
+/// 只读打开数据库。
+pub fn open_read_only(path: &String) -> Result<Int, Error> {
+    let flags: Int = pure::OPEN_READONLY;
+    return db::open(path, flags);
+}
+
+/// 关闭数据库连接（释放句柄；重复关闭返回 `closed:` 错误）。
+pub fn close(handle: Int) -> Result<Unit, Error> {
+    return db::close(handle);
+}
+
+/// 执行无结果集 SQL（可含多条语句）。
+pub fn exec(handle: Int, sql: &String) -> Result<Unit, Error> {
+    return db::exec(handle, sql);
+}
+
+/// 设置忙等待超时（毫秒）。
+pub fn busy_timeout(handle: Int, timeout_ms: Int) -> Result<Unit, Error> {
+    let ignored = db::busy_timeout(handle, timeout_ms)?;
+    return ok(());
+}
+
+/// 最近一次 SQL 修改的行数。
+pub fn changes(handle: Int) -> Result<Int, Error> {
+    return db::changes(handle);
+}
+
+/// 连接生命周期内的总修改行数。
+pub fn total_changes(handle: Int) -> Result<Int, Error> {
+    return db::total_changes(handle);
+}
+
+/// 最近一次插入的 rowid。
+pub fn last_insert_rowid(handle: Int) -> Result<Int, Error> {
+    return db::last_insert_rowid(handle);
+}
+
+/// 是否处于自动提交模式（true = 不在事务中）。
+pub fn is_autocommit(handle: Int) -> Result<Bool, Error> {
+    return db::is_autocommit(handle);
+}
+
+/// 最近一次错误的错误消息。
+pub fn error_message(handle: Int) -> Result<String, Error> {
+    return db::error_message(handle);
+}
+
+/// 最近一次错误的主结果码。
+pub fn error_code(handle: Int) -> Result<Int, Error> {
+    return db::error_code(handle);
+}
+
+// ---- 导出：语句 ----
+
+/// 准备语句；返回语句句柄。
+pub fn prepare(handle: Int, sql: &String) -> Result<Int, Error> {
+    return stmt::prepare(handle, sql);
+}
+
+/// 终结语句句柄（释放原生语句；重复关闭返回 `closed:` 错误）。
+pub fn finalize(handle: Int) -> Result<Unit, Error> {
+    return stmt::finalize(handle);
+}
+
+/// 复位语句（保留绑定）。
+pub fn reset(handle: Int) -> Result<Unit, Error> {
+    return stmt::reset(handle);
+}
+
+/// 清除语句绑定。
+pub fn clear_bindings(handle: Int) -> Result<Unit, Error> {
+    return stmt::clear_bindings(handle);
+}
+
+/// 绑定整数（参数下标从 1 开始）。
+pub fn bind_int(handle: Int, index: Int, value: Int) -> Result<Unit, Error> {
+    return stmt::bind_int(handle, index, value);
+}
+
+/// 绑定浮点数。
+pub fn bind_double(handle: Int, index: Int, value: Float64) -> Result<Unit, Error> {
+    return stmt::bind_double(handle, index, value);
+}
+
+/// 绑定文本（UTF-8）。
+pub fn bind_text(handle: Int, index: Int, text: &String) -> Result<Unit, Error> {
+    return stmt::bind_text(handle, index, text);
+}
+
+/// 绑定 BLOB（字节数组）。
+pub fn bind_blob(handle: Int, index: Int, data: &[UInt8]) -> Result<Unit, Error> {
+    return stmt::bind_blob(handle, index, data);
+}
+
+/// 绑定 NULL。
+pub fn bind_null(handle: Int, index: Int) -> Result<Unit, Error> {
+    return stmt::bind_null(handle, index);
+}
+
+/// 步进语句：`ok(true)` 有行可读，`ok(false)` 已结束。
+pub fn step(handle: Int) -> Result<Bool, Error> {
+    return stmt::step(handle);
+}
+
+/// 执行到结束（忽略结果行），返回修改行数。
+pub fn execute(handle: Int) -> Result<Int, Error> {
+    return stmt::execute(handle);
+}
+
+/// 结果列数。
+pub fn column_count(handle: Int) -> Result<Int, Error> {
+    return stmt::column_count(handle);
+}
+
+/// 列类型（`COLUMN_TYPE_*`）。
+pub fn column_type(handle: Int, col: Int) -> Result<Int, Error> {
+    return stmt::column_type(handle, col);
+}
+
+/// 列名。
+pub fn column_name(handle: Int, col: Int) -> Result<String, Error> {
+    return stmt::column_name(handle, col);
+}
+
+/// 列整数。
+pub fn column_int(handle: Int, col: Int) -> Result<Int, Error> {
+    return stmt::column_int(handle, col);
+}
+
+/// 列浮点。
+pub fn column_double(handle: Int, col: Int) -> Result<Float64, Error> {
+    return stmt::column_double(handle, col);
+}
+
+/// 列文本（TEXT 列按 UTF-8 解码；NULL 返回空串）。
+pub fn column_text(handle: Int, col: Int) -> Result<String, Error> {
+    return stmt::column_text(handle, col);
+}
+
+/// 列 JSON 化文本（INTEGER/FLOAT/TEXT 转文本；NULL 返回空串）。
+pub fn column_text_any(handle: Int, col: Int) -> Result<String, Error> {
+    return stmt::column_text_any(handle, col);
+}
+
+/// 列 BLOB 的字节长度（NULL 列返回 0）。
+pub fn column_bytes(handle: Int, col: Int) -> Result<Int, Error> {
+    return stmt::column_bytes(handle, col);
+}
+
+/// 列是否为 NULL。
+pub fn column_is_null(handle: Int, col: Int) -> Result<Bool, Error> {
+    return stmt::column_is_null(handle, col);
+}
+
+// ---- 导出：事务 ----
+
+/// 开始事务（`BEGIN`）。
+pub fn tx_begin(handle: Int) -> Result<Unit, Error> {
+    return tx::begin(handle);
+}
+
+/// 开始立即加写锁事务（`BEGIN IMMEDIATE`）。
+pub fn tx_begin_immediate(handle: Int) -> Result<Unit, Error> {
+    return tx::begin_immediate(handle);
+}
+
+/// 提交事务（`COMMIT`）。
+pub fn tx_commit(handle: Int) -> Result<Unit, Error> {
+    return tx::commit(handle);
+}
+
+/// 回滚事务（`ROLLBACK`）。
+pub fn tx_rollback(handle: Int) -> Result<Unit, Error> {
+    return tx::rollback(handle);
+}
+
+/// 创建保存点（`SAVEPOINT name`）。
+pub fn tx_savepoint(handle: Int, name: &String) -> Result<Unit, Error> {
+    return tx::savepoint(handle, name);
+}
+
+/// 回滚到保存点（`ROLLBACK TO name`）。
+pub fn tx_rollback_to(handle: Int, name: &String) -> Result<Unit, Error> {
+    return tx::rollback_to(handle, name);
+}
+
+/// 释放保存点（`RELEASE name`）。
+pub fn tx_release(handle: Int, name: &String) -> Result<Unit, Error> {
+    return tx::release(handle, name);
+}
+
+/// 保存点名字是否合法。
+pub fn valid_savepoint_name(name: &String) -> Bool {
+    return tx::valid_savepoint_name(name);
+}

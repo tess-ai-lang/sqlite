@@ -1,0 +1,95 @@
+// Tess.Sqlite 事务封装层（BEGIN / COMMIT / ROLLBACK / SAVEPOINT）
+//
+// 事务通过 `db::exec` 执行控制语句；不持有额外原生资源。
+
+import std::string;
+import "sqlite.tess" as pure;
+import "db.tess" as db;
+
+/// 开始事务（`BEGIN`）。
+pub fn begin(handle: Int) -> Result<Unit, Error> {
+    let stmt_text = "BEGIN";
+    return db::exec(handle, &stmt_text);
+}
+
+/// 开始立即加写锁事务（`BEGIN IMMEDIATE`）。
+pub fn begin_immediate(handle: Int) -> Result<Unit, Error> {
+    let stmt_text = "BEGIN IMMEDIATE";
+    return db::exec(handle, &stmt_text);
+}
+
+/// 提交事务（`COMMIT`）。
+pub fn commit(handle: Int) -> Result<Unit, Error> {
+    let stmt_text = "COMMIT";
+    return db::exec(handle, &stmt_text);
+}
+
+/// 回滚事务（`ROLLBACK`）。
+pub fn rollback(handle: Int) -> Result<Unit, Error> {
+    let stmt_text = "ROLLBACK";
+    return db::exec(handle, &stmt_text);
+}
+
+/// 创建保存点（`SAVEPOINT name`；名字只允许 ASCII 字母、数字、下划线，非空）。
+pub fn savepoint(handle: Int, name: &String) -> Result<Unit, Error> {
+    if (!valid_savepoint_name(name)) {
+        return err(Error::new(pure::invalid_argument_message("invalid savepoint name")));
+    }
+    let sql_save = savepoint_sql(name);
+    return db::exec(handle, &sql_save);
+}
+
+/// 回滚到保存点（`ROLLBACK TO name`）。
+pub fn rollback_to(handle: Int, name: &String) -> Result<Unit, Error> {
+    if (!valid_savepoint_name(name)) {
+        return err(Error::new(pure::invalid_argument_message("invalid savepoint name")));
+    }
+    let sql_rollback = rollback_to_sql(name);
+    return db::exec(handle, &sql_rollback);
+}
+
+/// 释放保存点（`RELEASE name`）。
+pub fn release(handle: Int, name: &String) -> Result<Unit, Error> {
+    if (!valid_savepoint_name(name)) {
+        return err(Error::new(pure::invalid_argument_message("invalid savepoint name")));
+    }
+    let sql_release = release_sql(name);
+    return db::exec(handle, &sql_release);
+}
+
+fn savepoint_sql(name: &String) -> String {
+    let copy = name.to_string();
+    return format("SAVEPOINT {}", copy);
+}
+
+fn rollback_to_sql(name: &String) -> String {
+    let copy = name.to_string();
+    return format("ROLLBACK TO {}", copy);
+}
+
+fn release_sql(name: &String) -> String {
+    let copy = name.to_string();
+    return format("RELEASE {}", copy);
+}
+
+/// 保存点名字是否合法：非空，仅 ASCII 字母、数字、下划线。
+pub fn valid_savepoint_name(name: &String) -> Bool {
+    let text = name.to_string();
+    let n = text.len();
+    if (n == 0) {
+        return false;
+    }
+    var i = 0;
+    while (i < n) {
+        let b = string::byte_at(text, i);
+        let is_upper = b >= 65 && b <= 90;
+        let is_lower = b >= 97 && b <= 122;
+        let is_digit = b >= 48 && b <= 57;
+        let is_under = b == 95;
+        if (!is_upper && !is_lower && !is_digit && !is_under) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}

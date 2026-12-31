@@ -1,2 +1,17 @@
 # 本地 MCP 配置（含授权令牌，不入库）
 .orbit/mcp.json
+.mcp.json
+.claude\settings.*.json
+.vs/
+dist/
+output/
+*.exe
+examples/*.tlb
+examples/libs/*.tlb
+examples/dist/
+compiler/target/
+compiler-tess/build/
+demo/**/*.exe
+runtime/prebuilt/
+deploy/debain/packages
+deploy/win64/packages

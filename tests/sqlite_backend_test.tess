@@ -1,0 +1,870 @@
+// Tess.Sqlite 封装层 + 宿主后端实测（tessc test）
+//
+// 直接 import 封装层源码（经默认 win.tess 后端），覆盖连接/语句/事务/列读取的正向行为、
+// 边界参数、错误类别、句柄关闭与类型不匹配检测，以及真实 SQLite（winsqlite3.dll）行为。
+
+import "../src/sqlite/sqlite.tess" as pure;
+import "../src/sqlite/db.tess" as db;
+import "../src/sqlite/stmt.tess" as stmt;
+import "../src/sqlite/tx.tess" as tx;
+
+fn expect_ok(handle: Int, label: String) -> Unit {
+    if (handle <= 0) {
+        panic(format("{}: expected ok handle, got {}", label, handle));
+    }
+    return;
+}
+
+fn expect_err_unit(result: Result<Unit, Error>, label: String) -> String {
+    match (result) {
+        case ok(_) => {
+            panic(format("{}: expected error but got ok", label));
+            return "";
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+}
+
+fn expect_err_int(result: Result<Int, Error>, label: String) -> String {
+    match (result) {
+        case ok(_) => {
+            panic(format("{}: expected error but got ok", label));
+            return "";
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+}
+
+fn open_memory_db() -> Int {
+    let path = ":memory:";
+    let flags: Int = 0;
+    let opened = db::open(&path, flags);
+    match (opened) {
+        case ok(handle) => {
+            return handle;
+        }
+        case err(e) => {
+            panic(format("open memory failed: {}", e.message));
+            return 0;
+        }
+    }
+}
+
+test "libversion returns a version" {
+    let v = db::libversion();
+    let n = db::libversion_number();
+    if (v.len() == 0) {
+        panic("libversion is empty");
+    }
+    if (n < 3000000) {
+        panic(format("unexpected libversion_number {}", n));
+    }
+    return;
+}
+
+test "open memory db and close" {
+    let handle = open_memory_db();
+    expect_ok(handle, "open memory");
+    let closed = db::close(handle);
+    match (closed) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    return;
+}
+
+test "close twice returns closed error" {
+    let handle = open_memory_db();
+    let first = db::close(handle);
+    match (first) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("first close failed: {}", e.message));
+        }
+    }
+    let second = expect_err_unit(db::close(handle), "second close");
+    if (second.len() == 0) {
+        panic("empty error");
+    }
+    let is_closed = pure::is_closed_message(&second);
+    if (!is_closed) {
+        panic(format("expected closed error, got `{}`", second));
+    }
+    return;
+}
+
+test "open with empty path returns invalid argument" {
+    let empty = "";
+    let flags: Int = 0;
+    let msg = expect_err_int(db::open(&empty, flags), "empty path");
+    let kind_ref_0 = "invalid argument";
+    let is_invalid = pure::is_error_kind(&msg, &kind_ref_0);
+    if (!is_invalid) {
+        panic(format("expected invalid argument, got `{}`", msg));
+    }
+    return;
+}
+
+test "exec creates table and inserts" {
+    let handle = open_memory_db();
+    let sql1 = "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER, price REAL, data BLOB)";
+    let r1 = db::exec(handle, &sql1);
+    match (r1) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("create table failed: {}", e.message));
+        }
+    }
+    let sql2 = "INSERT INTO items (name, qty, price) VALUES ('apple', 3, 1.5)";
+    let r2 = db::exec(handle, &sql2);
+    match (r2) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("insert failed: {}", e.message));
+        }
+    }
+    let changed = db::changes(handle);
+    match (changed) {
+        case ok(v) => {
+            if (v != 1) {
+                panic(format("expected 1 change, got {}", v));
+            }
+        }
+        case err(e) => {
+            panic(format("changes failed: {}", e.message));
+        }
+    }
+    let rowid = db::last_insert_rowid(handle);
+    match (rowid) {
+        case ok(v) => {
+            if (v != 1) {
+                panic(format("expected rowid 1, got {}", v));
+            }
+        }
+        case err(e) => {
+            panic(format("last_insert_rowid failed: {}", e.message));
+        }
+    }
+    let closed = db::close(handle);
+    match (closed) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    return;
+}
+
+test "prepare bind step and read columns" {
+    let handle = open_memory_db();
+    let create = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL, raw BLOB)";
+    match (db::exec(handle, &create)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("create failed: {}", e.message));
+        }
+    }
+    let insert = "INSERT INTO t (name, score, raw) VALUES (?, ?, ?)";
+    let st = expect_ok_int_from(stmt::prepare(handle, &insert), "prepare insert");
+    let lit_0 = "bob";
+    match (stmt::bind_text(st, 1, &lit_0)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("bind text failed: {}", e.message));
+        }
+    }
+    match (stmt::bind_double(st, 2, 9.5)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("bind double failed: {}", e.message));
+        }
+    }
+    var blob: [UInt8] = [];
+    blob.push(1 as UInt8);
+    blob.push(2 as UInt8);
+    blob.push(255 as UInt8);
+    match (stmt::bind_blob(st, 3, &blob)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("bind blob failed: {}", e.message));
+        }
+    }
+    let inserted = stmt::execute(st);
+    match (inserted) {
+        case ok(v) => {
+            if (v != 1) {
+                panic(format("expected 1 change, got {}", v));
+            }
+        }
+        case err(e) => {
+            panic(format("execute failed: {}", e.message));
+        }
+    }
+    match (stmt::finalize(st)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("finalize failed: {}", e.message));
+        }
+    }
+
+    let select = "SELECT id, name, score, raw FROM t WHERE name = ?";
+    let sel = expect_ok_int_from(stmt::prepare(handle, &select), "prepare select");
+    let lit_1 = "bob";
+    match (stmt::bind_text(sel, 1, &lit_1)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("bind select failed: {}", e.message));
+        }
+    }
+    let cols = stmt::column_count(sel);
+    match (cols) {
+        case ok(v) => {
+            if (v != 4) {
+                panic(format("expected 4 columns, got {}", v));
+            }
+        }
+        case err(e) => {
+            panic(format("column_count failed: {}", e.message));
+        }
+    }
+    let stepped = stmt::step(sel);
+    match (stepped) {
+        case ok(has_row) => {
+            if (!has_row) {
+                panic("expected a row");
+            }
+        }
+        case err(e) => {
+            panic(format("step failed: {}", e.message));
+        }
+    }
+    match (stmt::column_int(sel, 0)) {
+        case ok(v) => {
+            if (v != 1) {
+                panic(format("expected id 1, got {}", v));
+            }
+        }
+        case err(e) => {
+            panic(format("column_int failed: {}", e.message));
+        }
+    }
+    match (stmt::column_text(sel, 1)) {
+        case ok(v) => {
+            if (v != "bob") {
+                panic(format("expected bob, got `{}`", v));
+            }
+        }
+        case err(e) => {
+            panic(format("column_text failed: {}", e.message));
+        }
+    }
+    match (stmt::column_name(sel, 2)) {
+        case ok(v) => {
+            if (v != "score") {
+                panic(format("expected score, got `{}`", v));
+            }
+        }
+        case err(e) => {
+            panic(format("column_name failed: {}", e.message));
+        }
+    }
+    match (stmt::column_bytes(sel, 3)) {
+        case ok(v) => {
+            if (v != 3) {
+                panic(format("expected blob len 3, got {}", v));
+            }
+        }
+        case err(e) => {
+            panic(format("column_bytes failed: {}", e.message));
+        }
+    }
+    match (stmt::column_type(sel, 1)) {
+        case ok(v) => {
+            let t_text: Int = pure::COLUMN_TYPE_TEXT;
+            if (v != t_text) {
+                panic(format("expected TEXT type {}, got {}", t_text, v));
+            }
+        }
+        case err(e) => {
+            panic(format("column_type failed: {}", e.message));
+        }
+    }
+    let done = stmt::step(sel);
+    match (done) {
+        case ok(has_row) => {
+            if (has_row) {
+                panic("expected no more rows");
+            }
+        }
+        case err(e) => {
+            panic(format("second step failed: {}", e.message));
+        }
+    }
+    let fin = stmt::finalize(sel);
+    match (fin) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("finalize select failed: {}", e.message));
+        }
+    }
+    let closed = db::close(handle);
+    match (closed) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    return;
+}
+
+fn expect_ok_int_from(result: Result<Int, Error>, label: String) -> Int {
+    match (result) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{} failed: {}", label, e.message));
+            return 0;
+        }
+    }
+}
+
+test "failed prepare returns sqlite error" {
+    let handle = open_memory_db();
+    let sql = "SELECT * FROM missing_table";
+    let msg = expect_err_int(stmt::prepare(handle, &sql), "bad sql");
+    if (msg.len() == 0) {
+        panic("empty error");
+    }
+    let kind_ref_1 = "sqlite";
+    let is_sqlite = pure::is_error_kind(&msg, &kind_ref_1);
+    if (!is_sqlite) {
+        panic(format("expected sqlite error, got `{}`", msg));
+    }
+    let closed = db::close(handle);
+    match (closed) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    return;
+}
+
+test "constraint violation is reported as constraint" {
+    let handle = open_memory_db();
+    let create = "CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT UNIQUE)";
+    match (db::exec(handle, &create)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("create failed: {}", e.message));
+        }
+    }
+    let i1 = "INSERT INTO u (name) VALUES ('x')";
+    match (db::exec(handle, &i1)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("first insert failed: {}", e.message));
+        }
+    }
+    let msg = expect_err_unit(db::exec(handle, &i1), "duplicate insert");
+    let kind_ref_2 = "constraint";
+    let is_constraint = pure::is_error_kind(&msg, &kind_ref_2);
+    if (!is_constraint) {
+        panic(format("expected constraint error, got `{}`", msg));
+    }
+    let closed = db::close(handle);
+    match (closed) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    return;
+}
+
+test "statement handle errors after finalize and type mismatch" {
+    let handle = open_memory_db();
+    let sql = "SELECT 1";
+    let st = expect_ok_int_from(stmt::prepare(handle, &sql), "prepare select 1");
+    match (stmt::finalize(st)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("finalize failed: {}", e.message));
+        }
+    }
+    let msg = expect_err_unit(stmt::finalize(st), "finalize twice");
+    let is_closed = pure::is_closed_message(&msg);
+    if (!is_closed) {
+        panic(format("expected closed error, got `{}`", msg));
+    }
+    // 连接句柄传给语句函数 → invalid handle
+    let bad = expect_err_unit(stmt::finalize(handle), "db handle as stmt");
+    let kind_ref_3 = "invalid argument";
+    let is_invalid = pure::is_error_kind(&bad, &kind_ref_3);
+    if (!is_invalid) {
+        panic(format("expected invalid argument, got `{}`", bad));
+    }
+    // 已终结的语句句柄传给连接函数 → invalid handle（连接函数不接受语句句柄）
+    let bad2 = expect_err_unit(db::exec(st, &sql), "statement handle as db");
+    let kind_ref_3b = "invalid argument";
+    let is_invalid2 = pure::is_error_kind(&bad2, &kind_ref_3b);
+    if (!is_invalid2) {
+        panic(format("expected invalid argument, got `{}`", bad2));
+    }
+    let closed = db::close(handle);
+    match (closed) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    return;
+}
+
+test "closed db handle rejected by db functions" {
+    let handle = open_memory_db();
+    match (db::close(handle)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    let sql = "SELECT 1";
+    let msg = expect_err_unit(db::exec(handle, &sql), "exec on closed db");
+    let is_closed = pure::is_closed_message(&msg);
+    if (!is_closed) {
+        panic(format("expected closed error, got `{}`", msg));
+    }
+    let sql2 = "SELECT 1";
+    let msg2 = expect_err_int(stmt::prepare(handle, &sql2), "prepare on closed db");
+    let is_closed2 = pure::is_closed_message(&msg2);
+    if (!is_closed2) {
+        panic(format("expected closed error, got `{}`", msg2));
+    }
+    return;
+}
+
+test "busy timeout accepts negative" {
+    let handle = open_memory_db();
+    let r = db::busy_timeout(handle, -1);
+    match (r) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("busy_timeout failed: {}", e.message));
+        }
+    }
+    let r2 = db::busy_timeout(handle, 100);
+    match (r2) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("busy_timeout 100 failed: {}", e.message));
+        }
+    }
+    match (db::close(handle)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    return;
+}
+
+test "transaction commit and rollback" {
+    let handle = open_memory_db();
+    let create = "CREATE TABLE tx (id INTEGER PRIMARY KEY, v INTEGER)";
+    match (db::exec(handle, &create)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("create failed: {}", e.message));
+        }
+    }
+    match (tx::begin(handle)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("begin failed: {}", e.message));
+        }
+    }
+    let auto1 = db::is_autocommit(handle);
+    match (auto1) {
+        case ok(v) => {
+            if (v) {
+                panic("expected in transaction");
+            }
+        }
+        case err(e) => {
+            panic(format("is_autocommit failed: {}", e.message));
+        }
+    }
+    let ins = "INSERT INTO tx (v) VALUES (1)";
+    match (db::exec(handle, &ins)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("insert in tx failed: {}", e.message));
+        }
+    }
+    match (tx::rollback(handle)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("rollback failed: {}", e.message));
+        }
+    }
+    let count_sql = "SELECT COUNT(*) FROM tx";
+    let st = expect_ok_int_from(stmt::prepare(handle, &count_sql), "prepare count");
+    let stepped = stmt::step(st);
+    match (stepped) {
+        case ok(has_row) => {
+            if (!has_row) {
+                panic("expected count row");
+            }
+        }
+        case err(e) => {
+            panic(format("step failed: {}", e.message));
+        }
+    }
+    let count = stmt::column_int(st, 0);
+    match (count) {
+        case ok(v) => {
+            if (v != 0) {
+                panic(format("expected 0 rows after rollback, got {}", v));
+            }
+        }
+        case err(e) => {
+            panic(format("column_int failed: {}", e.message));
+        }
+    }
+    let fin = stmt::finalize(st);
+    match (fin) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("finalize failed: {}", e.message));
+        }
+    }
+    match (tx::begin_immediate(handle)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("begin immediate failed: {}", e.message));
+        }
+    }
+    let ins2 = "INSERT INTO tx (v) VALUES (2)";
+    match (db::exec(handle, &ins2)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("insert2 failed: {}", e.message));
+        }
+    }
+    match (tx::commit(handle)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("commit failed: {}", e.message));
+        }
+    }
+    let auto2 = db::is_autocommit(handle);
+    match (auto2) {
+        case ok(v) => {
+            if (!v) {
+                panic("expected autocommit after commit");
+            }
+        }
+        case err(e) => {
+            panic(format("is_autocommit failed: {}", e.message));
+        }
+    }
+    match (db::close(handle)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    return;
+}
+
+test "savepoint helpers" {
+    let ok_name = "sp_1";
+    if (!tx::valid_savepoint_name(&ok_name)) {
+        panic("sp_1 should be valid");
+    }
+    let bad_name = "sp-1";
+    if (tx::valid_savepoint_name(&bad_name)) {
+        panic("sp-1 should be invalid");
+    }
+    let empty = "";
+    if (tx::valid_savepoint_name(&empty)) {
+        panic("empty name should be invalid");
+    }
+    let handle = open_memory_db();
+    let create = "CREATE TABLE sp (id INTEGER PRIMARY KEY, v INTEGER)";
+    match (db::exec(handle, &create)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("create failed: {}", e.message));
+        }
+    }
+    let b = tx::begin(handle);
+    match (b) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("begin failed: {}", e.message));
+        }
+    }
+    let s0 = tx::savepoint(handle, &ok_name);
+    match (s0) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("savepoint failed: {}", e.message));
+        }
+    }
+    let ins = "INSERT INTO sp (v) VALUES (7)";
+    match (db::exec(handle, &ins)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("insert failed: {}", e.message));
+        }
+    }
+    let rb = tx::rollback_to(handle, &ok_name);
+    match (rb) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("rollback_to failed: {}", e.message));
+        }
+    }
+    let rl = tx::release(handle, &ok_name);
+    match (rl) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("release failed: {}", e.message));
+        }
+    }
+    match (tx::commit(handle)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("commit failed: {}", e.message));
+        }
+    }
+    let bad_sql = tx::savepoint(handle, &bad_name);
+    let bad_msg = expect_err_unit(bad_sql, "invalid savepoint name");
+    let kind_ref_4 = "invalid argument";
+    let is_invalid = pure::is_error_kind(&bad_msg, &kind_ref_4);
+    if (!is_invalid) {
+        panic(format("expected invalid argument, got `{}`", bad_msg));
+    }
+    match (db::close(handle)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    return;
+}
+
+test "null and column text any" {
+    let handle = open_memory_db();
+    let create = "CREATE TABLE n (a INTEGER, b TEXT, c REAL)";
+    match (db::exec(handle, &create)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("create failed: {}", e.message));
+        }
+    }
+    let ins = "INSERT INTO n (a, b, c) VALUES (NULL, NULL, NULL)";
+    match (db::exec(handle, &ins)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("insert failed: {}", e.message));
+        }
+    }
+    let sel = "SELECT a, b, c FROM n";
+    let st = expect_ok_int_from(stmt::prepare(handle, &sel), "prepare null select");
+    let stepped = stmt::step(st);
+    match (stepped) {
+        case ok(has_row) => {
+            if (!has_row) {
+                panic("expected row");
+            }
+        }
+        case err(e) => {
+            panic(format("step failed: {}", e.message));
+        }
+    }
+    match (stmt::column_is_null(st, 0)) {
+        case ok(v) => {
+            if (!v) {
+                panic("expected null column a");
+            }
+        }
+        case err(e) => {
+            panic(format("column_is_null failed: {}", e.message));
+        }
+    }
+    match (stmt::column_text(st, 1)) {
+        case ok(v) => {
+            if (v.len() != 0) {
+                panic("expected empty text for null");
+            }
+        }
+        case err(e) => {
+            panic(format("column_text failed: {}", e.message));
+        }
+    }
+    match (stmt::column_text_any(st, 2)) {
+        case ok(v) => {
+            if (v.len() != 0) {
+                panic("expected empty text for null float");
+            }
+        }
+        case err(e) => {
+            panic(format("column_text_any failed: {}", e.message));
+        }
+    }
+    let fin = stmt::finalize(st);
+    match (fin) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("finalize failed: {}", e.message));
+        }
+    }
+    match (db::close(handle)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    return;
+}
+
+test "reset and clear bindings reuse statement" {
+    let handle = open_memory_db();
+    let create = "CREATE TABLE r (v INTEGER)";
+    match (db::exec(handle, &create)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("create failed: {}", e.message));
+        }
+    }
+    let ins = "INSERT INTO r (v) VALUES (?)";
+    let st = expect_ok_int_from(stmt::prepare(handle, &ins), "prepare insert");
+    match (stmt::bind_int(st, 1, 10)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("bind 10 failed: {}", e.message));
+        }
+    }
+    let e1 = stmt::execute(st);
+    match (e1) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("execute 10 failed: {}", e.message));
+        }
+    }
+    let rs = stmt::reset(st);
+    match (rs) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("reset failed: {}", e.message));
+        }
+    }
+    let cb = stmt::clear_bindings(st);
+    match (cb) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("clear_bindings failed: {}", e.message));
+        }
+    }
+    match (stmt::bind_int(st, 1, 20)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("bind 20 failed: {}", e.message));
+        }
+    }
+    let e2 = stmt::execute(st);
+    match (e2) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("execute 20 failed: {}", e.message));
+        }
+    }
+    let fin = stmt::finalize(st);
+    match (fin) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("finalize failed: {}", e.message));
+        }
+    }
+    let total = db::total_changes(handle);
+    match (total) {
+        case ok(v) => {
+            if (v != 2) {
+                panic(format("expected 2 total changes, got {}", v));
+            }
+        }
+        case err(e) => {
+            panic(format("total_changes failed: {}", e.message));
+        }
+    }
+    match (db::close(handle)) {
+        case ok(_) => {
+        }
+        case err(e) => {
+            panic(format("close failed: {}", e.message));
+        }
+    }
+    return;
+}

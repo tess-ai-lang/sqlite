@@ -1,0 +1,329 @@
+// Tess.Sqlite 示例程序（单入口 + 子命令切换）
+//
+// 用法：
+//   tess_sqlite_examples demo                 一次跑完全部自检，输出 `sqlite: ok`
+//   tess_sqlite_examples version              打印插件的包名/版本/平台与 SQLite 库版本
+//   tess_sqlite_examples crud                 内存库建表 / 参数化写入 / 查询 / 返回值
+//   tess_sqlite_examples tx                   事务提交 / 回滚与保存点
+//   tess_sqlite_examples errors               错误类别判定（约束冲突 / 只读 / 已关闭）
+//
+// 每个子命令失败时以 `err(e.message)` 形式打印并退出码 1；成功退出码 0。
+
+import std::cli;
+import plugin::tess_sqlite;
+
+fn expect_int(r: Result<Int, Error>, ctx: String) -> Int {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+            return 0;
+        }
+    }
+}
+
+fn expect_bool(r: Result<Bool, Error>, ctx: String) -> Bool {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+            return false;
+        }
+    }
+}
+
+fn expect_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+            return "";
+        }
+    }
+}
+
+fn expect_double(r: Result<Float64, Error>, ctx: String) -> Float64 {
+    match (r) {
+        case ok(v) => {
+            return v;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+            return 0.0;
+        }
+    }
+}
+
+fn expect_unit(r: Result<Unit, Error>, ctx: String) -> Unit {
+    match (r) {
+        case ok(_) => {
+            return;
+        }
+        case err(e) => {
+            panic(format("{}: {}", ctx, e.message));
+        }
+    }
+}
+
+fn expect_err_text(r: Result<String, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error", ctx));
+            return "";
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+}
+
+fn expect_err_int(r: Result<Int, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error", ctx));
+            return "";
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+}
+
+fn expect_err_unit(r: Result<Unit, Error>, ctx: String) -> String {
+    match (r) {
+        case ok(_) => {
+            panic(format("{}: expected error", ctx));
+            return "";
+        }
+        case err(e) => {
+            return e.message;
+        }
+    }
+}
+
+// ---- 子命令 ----
+
+fn cmd_version() -> Unit {
+    print(format("package   : {}", expect_text(tess_sqlite::package_name(), "package_name")));
+    print(format("version   : {}", expect_text(tess_sqlite::package_version(), "package_version")));
+    print(format("platform  : {}", expect_text(tess_sqlite::package_platform(), "package_platform")));
+    print(format("sqlite    : {}", expect_text(tess_sqlite::libversion(), "libversion")));
+    print(format("sqlite num: {}", expect_int(tess_sqlite::libversion_number(), "libversion_number")));
+    return;
+}
+
+fn cmd_crud() -> Unit {
+    let db = expect_int(tess_sqlite::open_memory(), "open_memory");
+    let create = "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, score REAL, raw BLOB)";
+    expect_unit(tess_sqlite::exec(db, &create), "exec create");
+
+    let insert = "INSERT INTO notes (title, score, raw) VALUES (?, ?, ?)";
+    let st = expect_int(tess_sqlite::prepare(db, &insert), "prepare insert");
+    let title = "示例条目";
+    expect_unit(tess_sqlite::bind_text(st, 1, &title), "bind_text");
+    expect_unit(tess_sqlite::bind_double(st, 2, 4.25), "bind_double");
+    var blob: [UInt8] = [];
+    blob.push(0 as UInt8);
+    blob.push(1 as UInt8);
+    expect_unit(tess_sqlite::bind_blob(st, 3, &blob), "bind_blob");
+    let changes = expect_int(tess_sqlite::execute(st), "execute insert");
+    expect_unit(tess_sqlite::finalize(st), "finalize insert");
+    print(format("inserted changes={} rowid={}", changes, expect_int(tess_sqlite::last_insert_rowid(db), "last_insert_rowid")));
+
+    let select = "SELECT id, title, score, byte_len FROM (SELECT id, title, score, length(raw) AS byte_len FROM notes)";
+    let sel = expect_int(tess_sqlite::prepare(db, &select), "prepare select");
+    let cols = expect_int(tess_sqlite::column_count(sel), "column_count");
+    while (expect_bool(tess_sqlite::step(sel), "step")) {
+        let id = expect_int(tess_sqlite::column_int(sel, 0), "column_int");
+        let text = expect_text(tess_sqlite::column_text_any(sel, 1), "column_text_any");
+        let score = expect_double(tess_sqlite::column_double(sel, 2), "column_double");
+        let bytes = expect_int(tess_sqlite::column_int(sel, 3), "column_int raw len");
+        print(format("row id={} title={} score={} blob_len={} cols={}", id, text, score, bytes, cols));
+    }
+    expect_unit(tess_sqlite::finalize(sel), "finalize select");
+    expect_unit(tess_sqlite::close(db), "close db");
+    return;
+}
+
+fn cmd_tx() -> Unit {
+    let db = expect_int(tess_sqlite::open_memory(), "open_memory");
+    let create = "CREATE TABLE item (id INTEGER PRIMARY KEY, v INTEGER)";
+    expect_unit(tess_sqlite::exec(db, &create), "exec create");
+
+    expect_unit(tess_sqlite::tx_begin(db), "tx_begin");
+    let ins1 = "INSERT INTO item (v) VALUES (1)";
+    expect_unit(tess_sqlite::exec(db, &ins1), "exec insert 1");
+    expect_unit(tess_sqlite::tx_rollback(db), "tx_rollback");
+
+    expect_unit(tess_sqlite::tx_begin_immediate(db), "tx_begin_immediate");
+    expect_unit(tess_sqlite::exec(db, &ins1), "exec insert 2");
+    let sp = "sp_one";
+    expect_unit(tess_sqlite::tx_savepoint(db, &sp), "tx_savepoint");
+    let ins2 = "INSERT INTO item (v) VALUES (2)";
+    expect_unit(tess_sqlite::exec(db, &ins2), "exec insert 3");
+    expect_unit(tess_sqlite::tx_rollback_to(db, &sp), "tx_rollback_to");
+    expect_unit(tess_sqlite::tx_release(db, &sp), "tx_release");
+    expect_unit(tess_sqlite::tx_commit(db), "tx_commit");
+
+    let count = "SELECT COUNT(*) FROM item";
+    let st = expect_int(tess_sqlite::prepare(db, &count), "prepare count");
+    let has_row = expect_bool(tess_sqlite::step(st), "step count");
+    let n = expect_int(tess_sqlite::column_int(st, 0), "column_int count");
+    print(format("rows after tx={} has_row={}", n, has_row));
+    expect_unit(tess_sqlite::finalize(st), "finalize count");
+    expect_unit(tess_sqlite::close(db), "close db");
+    return;
+}
+
+fn cmd_errors() -> Unit {
+    let empty = "";
+    let open_err = expect_err_int(tess_sqlite::open(&empty), "open empty");
+    print(format("open empty         -> {}", open_err));
+    let db = expect_int(tess_sqlite::open_memory(), "open_memory");
+    let create = "CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT UNIQUE)";
+    expect_unit(tess_sqlite::exec(db, &create), "exec create");
+    let ins = "INSERT INTO u (name) VALUES ('x')";
+    expect_unit(tess_sqlite::exec(db, &ins), "exec insert 1");
+    let dup_err = expect_err_unit(tess_sqlite::exec(db, &ins), "exec insert 2");
+    print(format("duplicate insert   -> {}", dup_err));
+    let bad = "SELECT * FROM no_such_table";
+    let prep_err = expect_err_int(tess_sqlite::prepare(db, &bad), "prepare bad");
+    print(format("bad prepare        -> {}", prep_err));
+    let empty_sql = " ";
+    let exec_err = expect_err_unit(tess_sqlite::exec(db, &empty_sql), "exec empty");
+    print(format("empty sql          -> {}", exec_err));
+    expect_unit(tess_sqlite::close(db), "close db");
+    let close_err = expect_err_unit(tess_sqlite::close(db), "close twice");
+    print(format("close twice        -> {}", close_err));
+    let kind = "closed";
+    print(format("is_closed predicate: {}", expect_bool(tess_sqlite::is_closed(&close_err), "is_closed")));
+    let text_err = expect_err_text(tess_sqlite::column_name(0, 0), "column_name bad handle");
+    print(format("bad handle         -> {}", text_err));
+    return;
+}
+
+fn cmd_demo() -> Unit {
+    // 元数据
+    let name = expect_text(tess_sqlite::package_name(), "package_name");
+    if (name != "tess.sqlite") {
+        panic(format("unexpected package_name `{}`", name));
+    }
+    let platform = expect_text(tess_sqlite::package_platform(), "package_platform");
+    if (!platform.contains("x64")) {
+        panic(format("unexpected package_platform `{}`", platform));
+    }
+    if (expect_text(tess_sqlite::libversion(), "libversion").len() == 0) {
+        panic("empty sqlite libversion");
+    }
+
+    // CRUD + 参数绑定
+    let db = expect_int(tess_sqlite::open_memory(), "open_memory");
+    expect_unit(tess_sqlite::busy_timeout(db, 250), "busy_timeout");
+    let create = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, score REAL)";
+    expect_unit(tess_sqlite::exec(db, &create), "exec create t");
+    let insert = "INSERT INTO t (name, score) VALUES (?, ?)";
+    let st = expect_int(tess_sqlite::prepare(db, &insert), "prepare insert");
+    let label = "alpha";
+    expect_unit(tess_sqlite::bind_text(st, 1, &label), "bind_text");
+    expect_unit(tess_sqlite::bind_double(st, 2, 9.5), "bind_double");
+    let inserted = expect_int(tess_sqlite::execute(st), "execute insert");
+    expect_unit(tess_sqlite::finalize(st), "finalize insert");
+    if (inserted != 1) {
+        panic(format("expected 1 inserted row, got {}", inserted));
+    }
+    if (expect_int(tess_sqlite::changes(db), "changes") != 1) {
+        panic("expected changes 1");
+    }
+    if (expect_int(tess_sqlite::last_insert_rowid(db), "last_insert_rowid") != 1) {
+        panic("expected rowid 1");
+    }
+
+    let select = "SELECT id, name, score FROM t WHERE name = ?";
+    let sel = expect_int(tess_sqlite::prepare(db, &select), "prepare select");
+    expect_unit(tess_sqlite::bind_text(sel, 1, &label), "bind_text select");
+    let has_row = expect_bool(tess_sqlite::step(sel), "step");
+    if (!has_row) {
+        panic("expected a row");
+    }
+    if (expect_int(tess_sqlite::column_int(sel, 0), "column_int") != 1) {
+        panic("expected id 1");
+    }
+    if (expect_text(tess_sqlite::column_text(sel, 1), "column_text") != label) {
+        panic("expected name alpha");
+    }
+    let score = expect_double(tess_sqlite::column_double(sel, 2), "column_double");
+    if (score < 9.4 || score > 9.6) {
+        panic(format("unexpected score {}", score));
+    }
+    if (expect_text(tess_sqlite::column_name(sel, 1), "column_name") != "name") {
+        panic("expected column name `name`");
+    }
+    expect_unit(tess_sqlite::finalize(sel), "finalize select");
+    if (expect_bool(tess_sqlite::is_autocommit(db), "is_autocommit") == false) {
+        panic("expected autocommit true");
+    }
+
+    // 事务
+    expect_unit(tess_sqlite::tx_begin(db), "tx_begin");
+    let ins2 = "INSERT INTO t (name, score) VALUES ('beta', 1.0)";
+    expect_unit(tess_sqlite::exec(db, &ins2), "exec insert in tx");
+    expect_unit(tess_sqlite::tx_rollback(db), "tx_rollback");
+    let count_sql = "SELECT COUNT(*) FROM t";
+    let cnt = expect_int(tess_sqlite::prepare(db, &count_sql), "prepare count");
+    let row_ok = expect_bool(tess_sqlite::step(cnt), "step count");
+    let n = expect_int(tess_sqlite::column_int(cnt, 0), "column_int count");
+    expect_unit(tess_sqlite::finalize(cnt), "finalize count");
+    if (!row_ok || n != 1) {
+        panic(format("expected 1 row after rollback, got {}", n));
+    }
+
+    // 错误类别
+    let dup = "INSERT INTO t (id, name) VALUES (1, 'dup')";
+    let dup_err = expect_err_unit(tess_sqlite::exec(db, &dup), "exec duplicate id");
+    if (!expect_bool(tess_sqlite::is_constraint(&dup_err), "is_constraint")) {
+        panic(format("expected constraint error, got `{}`", dup_err));
+    }
+    let bad = "SELECT * FROM missing";
+    let bad_err = expect_err_int(tess_sqlite::prepare(db, &bad), "prepare bad");
+    if (!expect_bool(tess_sqlite::is_sqlite(&bad_err), "is_sqlite")) {
+        panic(format("expected sqlite error, got `{}`", bad_err));
+    }
+
+    // 关闭与复用
+    expect_unit(tess_sqlite::close(db), "close db");
+    let closed_err = expect_err_unit(tess_sqlite::exec(db, &ins2), "exec closed");
+    if (!expect_bool(tess_sqlite::is_closed(&closed_err), "is_closed")) {
+        panic(format("expected closed error, got `{}`", closed_err));
+    }
+    return;
+}
+
+fn main() -> Unit {
+    let args = cli::args();
+    var command = "demo";
+    if (args.len() >= 2) {
+        command = args[1];
+    }
+    if (command == "version") {
+        cmd_version();
+    } else if (command == "crud") {
+        cmd_crud();
+    } else if (command == "tx") {
+        cmd_tx();
+    } else if (command == "errors") {
+        cmd_errors();
+    } else if (command == "demo") {
+        cmd_demo();
+        print("sqlite: ok");
+    } else {
+        eprintln("usage: tess_sqlite_examples [demo|version|crud|tx|errors]");
+        cli::exit(2);
+    }
+    return;
+}

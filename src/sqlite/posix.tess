@@ -1,0 +1,477 @@
+// Tess.Sqlite — POSIX x86-64 后端（libc + libsqlite3.so.0）
+//
+// 用法：import "posix.tess" as backend;
+// 本文件与 win.tess 公开 API 签名与语义完全一致；POSIX 构建在暂存目录用本文件覆盖 win.tess 后编译。
+// 约定：所有 SQLite 调用都在 unsafe { ... } 块内；extern 签名参数/返回仅 Int / Float64（返回可为 Unit）。
+// 内存：控制块由 malloc / free 管理（memset 在 POSIX 下是 unsafe 内建，不声明 extern）。
+
+import "sqlite.tess" as pure;
+
+// ---- libc（内存） ----
+extern fn malloc(bytes: Int) -> Int;
+extern fn free(memory: Int) -> Unit;
+
+// ---- libsqlite3.so.0（系统 SQLite 3） ----
+extern "libsqlite3.so.0" fn sqlite3_open(filename: Int, db_out: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_open_v2(filename: Int, db_out: Int, flags: Int, vfs: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_close(db: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_close_v2(db: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_errmsg(db: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_errcode(db: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_extended_errcode(db: Int) -> Int;
+// ---- 库信息 ----
+extern "libsqlite3.so.0" fn sqlite3_busy_timeout(db: Int, ms: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_changes(db: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_total_changes(db: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_last_insert_rowid(db: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_get_autocommit(db: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_libversion() -> Int;
+extern "libsqlite3.so.0" fn sqlite3_libversion_number() -> Int;
+extern "libsqlite3.so.0" fn sqlite3_prepare_v2(db: Int, sql: Int, sql_len: Int, stmt_out: Int, tail: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_step(stmt: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_finalize(stmt: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_reset(stmt: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_clear_bindings(stmt: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_bind_int64(stmt: Int, index: Int, value: Int) -> Int;
+// sqlite3_bind_double 的签名是 (Int, Int, Float64)，与 tessc 0.6.29 的混合 extern 参数寄存器
+// 分配有冲突（见 bind_double 注释），因此不声明它，而改用 sqlite3_bind_text 传十进制文本。
+extern "libsqlite3.so.0" fn sqlite3_bind_text(stmt: Int, index: Int, text: Int, n: Int, destructor: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_bind_blob(stmt: Int, index: Int, data: Int, n: Int, destructor: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_bind_null(stmt: Int, index: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_column_count(stmt: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_column_type(stmt: Int, col: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_column_int64(stmt: Int, col: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_column_double(stmt: Int, col: Int) -> Float64;
+extern "libsqlite3.so.0" fn sqlite3_column_text(stmt: Int, col: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_column_blob(stmt: Int, col: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_column_bytes(stmt: Int, col: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_column_name(stmt: Int, col: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_exec(db: Int, sql: Int, cb: Int, arg: Int, errmsg_out: Int) -> Int;
+extern "libsqlite3.so.0" fn sqlite3_free(ptr: Int) -> Unit;
+
+// ---- 内存（malloc / free） ----
+
+/// 分配 `size` 字节并将内容清零，失败返回 0。
+pub fn alloc_zero(size: Int) -> Int {
+    if (size <= 0) {
+        return 0;
+    }
+    var ptr: Int = 0;
+    unsafe {
+        ptr = malloc(size);
+    };
+    if (ptr != 0) {
+        pure::zero_memory(ptr, size);
+    }
+    return ptr;
+}
+
+/// 释放控制块内存（0 安全）。
+pub fn free_mem(ptr: Int) -> Unit {
+    if (ptr == 0) {
+        return;
+    }
+    unsafe {
+        free(ptr);
+    };
+    return;
+}
+
+/// 释放 SQLite 分配的内存（0 安全）。
+pub fn free_sqlite_mem(ptr: Int) -> Unit {
+    if (ptr == 0) {
+        return;
+    }
+    unsafe {
+        sqlite3_free(ptr);
+    };
+    return;
+}
+
+// ---- 库信息 ----
+
+/// SQLite 库版本字符串（如 `3.45.0`）。
+pub fn libversion() -> String {
+    var ptr: Int = 0;
+    unsafe {
+        ptr = sqlite3_libversion();
+    };
+    if (ptr == 0) {
+        return "";
+    }
+    return pure::cstr_to_string(ptr);
+}
+
+/// SQLite 库版本号（如 3045000）。
+pub fn libversion_number() -> Int {
+    var v: Int = 0;
+    unsafe {
+        v = sqlite3_libversion_number();
+    };
+    return v;
+}
+
+// ---- 连接 ----
+
+/// 打开数据库连接；`filename` 为 UTF-8 字节数组（需以 NUL 结尾），返回 `Result<db_ptr, 结果码>`。
+/// 失败时 `db_ptr` 可能非 0，调用方负责 `close_db_ptr`。
+pub fn open_db(filename: &String, flags: Int, db_out: Int) -> Int {
+    // 写入 db_out 指向的 8 字节槽；返回 SQLite 结果码（0 = OK）。
+    var rc: Int = 0;
+    let n = filename.len();
+    let buf = alloc_zero(n + 1);
+    if (buf == 0) {
+        return pure::SQLITE_NOMEM;
+    }
+    pure::write_cstr(buf, filename);
+    if (flags <= 0) {
+        var opened: Int = 0;
+        unsafe {
+            rc = sqlite3_open(buf, db_out);
+            opened = pure::load_ptr(db_out, 0);
+        };
+        free_mem(buf);
+        if (rc != 0 && opened != 0) {
+            unsafe {
+                sqlite3_close(opened);
+            };
+        }
+        return rc;
+    }
+    unsafe {
+        rc = sqlite3_open_v2(buf, db_out, flags, 0);
+    };
+    free_mem(buf);
+    let opened2 = pure::load_ptr(db_out, 0);
+    if (rc != 0 && opened2 != 0) {
+        unsafe {
+            sqlite3_close(opened2);
+        };
+    }
+    return rc;
+}
+
+/// 关闭数据库连接（返回 SQLite 结果码）。
+pub fn close_db(db: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_close(db);
+    };
+    return rc;
+}
+
+/// 关闭数据库连接（允许未完成语句渐进释放，返回 SQLite 结果码）。
+pub fn close_db_v2(db: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_close_v2(db);
+    };
+    return rc;
+}
+
+/// 最近一次错误的错误消息（UTF-8 字符串；`db` 为 0 时返回空串）。
+pub fn errmsg(db: Int) -> String {
+    if (db == 0) {
+        return "";
+    }
+    var ptr: Int = 0;
+    unsafe {
+        ptr = sqlite3_errmsg(db);
+    };
+    if (ptr == 0) {
+        return "";
+    }
+    return pure::cstr_to_string(ptr);
+}
+
+/// 最近一次错误的主结果码。
+pub fn errcode(db: Int) -> Int {
+    if (db == 0) {
+        return 0;
+    }
+    var v: Int = 0;
+    unsafe {
+        v = sqlite3_errcode(db);
+    };
+    return v;
+}
+
+/// 最近一次错误的扩展结果码。
+pub fn extended_errcode(db: Int) -> Int {
+    if (db == 0) {
+        return 0;
+    }
+    var v: Int = 0;
+    unsafe {
+        v = sqlite3_extended_errcode(db);
+    };
+    return v;
+}
+
+/// 设置忙等待超时（毫秒）。`ms < 0` 时按 0 处理（立即返回）。
+pub fn busy_timeout(db: Int, ms: Int) -> Int {
+    var rc: Int = 0;
+    var value = ms;
+    if (ms < 0) {
+        value = 0;
+    }
+    unsafe {
+        rc = sqlite3_busy_timeout(db, value);
+    };
+    return rc;
+}
+
+/// 最近一次 SQL 修改的行数。
+pub fn changes(db: Int) -> Int {
+    var v: Int = 0;
+    unsafe {
+        v = sqlite3_changes(db);
+    };
+    return v;
+}
+
+/// 连接生命周期内的总修改行数。
+pub fn total_changes(db: Int) -> Int {
+    var v: Int = 0;
+    unsafe {
+        v = sqlite3_total_changes(db);
+    };
+    return v;
+}
+
+/// 最近一次插入的 rowid。
+pub fn last_insert_rowid(db: Int) -> Int {
+    var v: Int = 0;
+    unsafe {
+        v = sqlite3_last_insert_rowid(db);
+    };
+    return v;
+}
+
+/// 连接是否处于自动提交模式（1 = 否，0 = 在事务中）。
+pub fn get_autocommit(db: Int) -> Int {
+    var v: Int = 0;
+    unsafe {
+        v = sqlite3_get_autocommit(db);
+    };
+    return v;
+}
+
+/// 执行无结果集 SQL（`exec`）：返回结果码，错误分支把错误消息写入 `errmsg_out`（非 0 时）。
+pub fn exec(db: Int, sql: &String) -> Int {
+    let n = sql.len();
+    let buf = alloc_zero(n + 1);
+    if (buf == 0) {
+        return pure::SQLITE_NOMEM;
+    }
+    pure::write_cstr(buf, sql);
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_exec(db, buf, 0, 0, 0);
+    };
+    free_mem(buf);
+    return rc;
+}
+
+// ---- 语句 ----
+
+/// 准备语句：把原生语句指针写入 `stmt_out` 指向的 8 字节槽，返回 SQLite 结果码。
+pub fn prepare_v2(db: Int, sql: &String, stmt_out: Int) -> Int {
+    let n = sql.len();
+    let buf = alloc_zero(n + 1);
+    if (buf == 0) {
+        return pure::SQLITE_NOMEM;
+    }
+    pure::write_cstr(buf, sql);
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_prepare_v2(db, buf, n, stmt_out, 0);
+    };
+    free_mem(buf);
+    return rc;
+}
+
+/// 步进语句（返回 `SQLITE_ROW` / `SQLITE_DONE` / 错误码）。
+pub fn step(stmt: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_step(stmt);
+    };
+    return rc;
+}
+
+/// 终结语句（释放原生语句资源，返回 SQLite 结果码）。
+pub fn finalize(stmt: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_finalize(stmt);
+    };
+    return rc;
+}
+
+/// 复位语句（保留绑定）。
+pub fn reset(stmt: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_reset(stmt);
+    };
+    return rc;
+}
+
+/// 清除语句绑定。
+pub fn clear_bindings(stmt: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_clear_bindings(stmt);
+    };
+    return rc;
+}
+
+/// 绑定 64 位整数（`index` 从 1 开始）。
+pub fn bind_int64(stmt: Int, index: Int, value: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_bind_int64(stmt, index, value);
+    };
+    return rc;
+}
+
+/// 绑定浮点数（与 win.tess 相同：走 sqlite3_bind_text 传十进制文本，见该文件注释）。
+pub fn bind_double(stmt: Int, index: Int, value: Float64) -> Int {
+    let text = format("{}", value);
+    let bytes = pure::string_to_bytes(&text);
+    return bind_text(stmt, index, &bytes);
+}
+
+/// 绑定文本（按字节数组；用 SQLITE_TRANSIENT 让 SQLite 复制，返回后缓冲即可释放）。
+pub fn bind_text(stmt: Int, index: Int, data: &[UInt8]) -> Int {
+    let n = data.len();
+    let buf = alloc_zero(n + 1);
+    if (buf == 0) {
+        return pure::SQLITE_NOMEM;
+    }
+    pure::bytes_to_buffer(data, buf);
+    pure::store_u8_at(buf, n, 0);
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_bind_text(stmt, index, buf, n, pure::BIND_TRANSIENT);
+    };
+    free_mem(buf);
+    return rc;
+}
+
+/// 绑定 BLOB（按字节数组；SQLITE_TRANSIENT）。
+pub fn bind_blob(stmt: Int, index: Int, data: &[UInt8]) -> Int {
+    let n = data.len();
+    let buf = alloc_zero(n + 1);
+    if (buf == 0) {
+        return pure::SQLITE_NOMEM;
+    }
+    pure::bytes_to_buffer(data, buf);
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_bind_blob(stmt, index, buf, n, pure::BIND_TRANSIENT);
+    };
+    free_mem(buf);
+    return rc;
+}
+
+/// 绑定 NULL。
+pub fn bind_null(stmt: Int, index: Int) -> Int {
+    var rc: Int = 0;
+    unsafe {
+        rc = sqlite3_bind_null(stmt, index);
+    };
+    return rc;
+}
+
+// ---- 列读取 ----
+
+/// 结果列数。
+pub fn column_count(stmt: Int) -> Int {
+    var v: Int = 0;
+    unsafe {
+        v = sqlite3_column_count(stmt);
+    };
+    return v;
+}
+
+/// 列类型（`COLUMN_TYPE_*`）。
+pub fn column_type(stmt: Int, col: Int) -> Int {
+    var v: Int = 0;
+    unsafe {
+        v = sqlite3_column_type(stmt, col);
+    };
+    return v;
+}
+
+/// 列整数（INTEGER）。
+pub fn column_int64(stmt: Int, col: Int) -> Int {
+    var v: Int = 0;
+    unsafe {
+        v = sqlite3_column_int64(stmt, col);
+    };
+    return v;
+}
+
+/// 列浮点（FLOAT / 可转换值）。
+pub fn column_double(stmt: Int, col: Int) -> Float64 {
+    var v: Float64 = 0.0;
+    unsafe {
+        v = sqlite3_column_double(stmt, col);
+    };
+    return v;
+}
+
+/// 列文本字节数（不区分 TEXT/BLOB，`column_bytes`）。
+pub fn column_bytes(stmt: Int, col: Int) -> Int {
+    var v: Int = 0;
+    unsafe {
+        v = sqlite3_column_bytes(stmt, col);
+    };
+    return v;
+}
+
+/// 列文本（UTF-8 字节；NULL 列返回空数组）。
+pub fn column_text_bytes(stmt: Int, col: Int) -> [UInt8] {
+    var ptr: Int = 0;
+    unsafe {
+        ptr = sqlite3_column_text(stmt, col);
+    };
+    if (ptr == 0) {
+        return [];
+    }
+    let n = column_bytes(stmt, col);
+    if (n <= 0) {
+        return [];
+    }
+    return pure::buffer_bytes(ptr, n);
+}
+
+/// 列 BLOB（字节；NULL 列返回空数组）。
+pub fn column_blob_bytes(stmt: Int, col: Int) -> [UInt8] {
+    var ptr: Int = 0;
+    unsafe {
+        ptr = sqlite3_column_blob(stmt, col);
+    };
+    if (ptr == 0) {
+        return [];
+    }
+    let n = column_bytes(stmt, col);
+    if (n <= 0) {
+        return [];
+    }
+    return pure::buffer_bytes(ptr, n);
+}
+
+/// 列名（UTF-8 字符串）。
+pub fn column_name(stmt: Int, col: Int) -> String {
+    var ptr: Int = 0;
+    unsafe {
+        ptr = sqlite3_column_name(stmt, col);
+    };
+    if (ptr == 0) {
+        return "";
+    }
+    return pure::cstr_to_string(ptr);
+}

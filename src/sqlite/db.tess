@@ -1,0 +1,184 @@
+// Tess.Sqlite 连接封装层（句柄控制块 + 参数校验 + 错误类别）
+//
+// 句柄是原生堆上的控制块（Int 指针），布局见 sqlite.tess：
+//   [0] native  sqlite3* 指针
+//   [8] kind    HANDLE_KIND_DB
+//   [16] db     所属连接句柄（语句句柄引用连接控制块；连接为 0）
+//   [24] open   1 = 有效，0 = 已关闭
+//   [32] cols   列数缓存
+//   [40] stepped 语句是否已步进
+// 句柄关闭后控制块被释放，任何使用都得到 `closed:` 错误。
+
+import "win.tess" as backend;
+import "sqlite.tess" as pure;
+
+/// 连接句柄标题（错误消息用）。
+const DB_LABEL: String = "db";
+
+fn alloc_db_handle(native: Int) -> Result<Int, Error> {
+    let block = backend::alloc_zero(pure::HANDLE_SIZE);
+    if (block == 0) {
+        return err(Error::new(pure::out_of_memory_message()));
+    }
+    pure::store_ptr(block, pure::HANDLE_OFF_NATIVE, native);
+    pure::store_ptr(block, pure::HANDLE_OFF_KIND, pure::HANDLE_KIND_DB);
+    pure::store_ptr(block, pure::HANDLE_OFF_DB, 0);
+    pure::store_ptr(block, pure::HANDLE_OFF_OPEN, 1);
+    pure::store_ptr(block, pure::HANDLE_OFF_COLS, 0);
+    pure::store_ptr(block, pure::HANDLE_OFF_STEPPED, 0);
+    return ok(block);
+}
+
+/// 步进时把原生状态写回控制块（供 stmt 封装使用）。
+pub fn set_handle_field(handle: Int, offset: Int, value: Int) -> Unit {
+    pure::store_ptr(handle, offset, value);
+    return;
+}
+
+/// 读取控制块字段。
+pub fn get_handle_field(handle: Int, offset: Int) -> Int {
+    return pure::load_ptr(handle, offset);
+}
+
+/// 校验连接句柄，返回原生 `sqlite3*` 指针。
+pub fn require_db(handle: Int) -> Result<Int, Error> {
+    if (handle <= 0) {
+        return err(Error::new(pure::closed_message(DB_LABEL)));
+    }
+    let kind = pure::load_ptr(handle, pure::HANDLE_OFF_KIND);
+    let db_kind: Int = pure::HANDLE_KIND_DB;
+    if (kind != db_kind) {
+        return err(Error::new(pure::invalid_argument_message("invalid handle")));
+    }
+    let open_flag = pure::load_ptr(handle, pure::HANDLE_OFF_OPEN);
+    if (open_flag == 0) {
+        return err(Error::new(pure::closed_message(DB_LABEL)));
+    }
+    let native = pure::load_ptr(handle, pure::HANDLE_OFF_NATIVE);
+    if (native == 0) {
+        return err(Error::new(pure::closed_message(DB_LABEL)));
+    }
+    return ok(native);
+}
+
+/// 以 SQLite 错误消息构造 Error。
+pub fn sqlite_error(native: Int, code: Int) -> Error {
+    let text = backend::errmsg(native);
+    return Error::new(pure::code_error_message(code, text));
+}
+
+/// 打开数据库连接（`flags` 用 `OPEN_*` 常量组合；0 = 默认读写创建）。
+pub fn open(path: &String, flags: Int) -> Result<Int, Error> {
+    if (path.len() == 0) {
+        return err(Error::new(pure::invalid_argument_message("db path is empty")));
+    }
+    let slot = backend::alloc_zero(8);
+    if (slot == 0) {
+        return err(Error::new(pure::out_of_memory_message()));
+    }
+    pure::store_ptr(slot, 0, 0);
+    let rc = backend::open_db(path, flags, slot);
+    let native = pure::load_ptr(slot, 0);
+    backend::free_mem(slot);
+    if (rc != 0) {
+        var text = "";
+        if (native != 0) {
+            text = backend::errmsg(native);
+        }
+        let msg = pure::code_error_message(rc, text);
+        if (native != 0) {
+            let closed = backend::close_db(native);
+            let ignored = closed;
+        }
+        return err(Error::new(msg));
+    }
+    if (native == 0) {
+        return err(Error::new(pure::context_error_message(pure::SQLITE_ERROR, "open returned no handle")));
+    }
+    let block = alloc_db_handle(native)?;
+    return ok(block);
+}
+
+/// 关闭连接句柄（释放控制块；重复关闭返回 `closed:` 错误）。
+pub fn close(handle: Int) -> Result<Unit, Error> {
+    let native = require_db(handle)?;
+    let rc = backend::close_db(native);
+    // 无论成功与否都释放控制块并标记关闭：连接已不可用。
+    pure::store_ptr(handle, pure::HANDLE_OFF_OPEN, 0);
+    pure::store_ptr(handle, pure::HANDLE_OFF_NATIVE, 0);
+    backend::free_mem(handle);
+    if (rc != 0) {
+        return err(Error::new(pure::context_error_message(rc, "close failed")));
+    }
+    return ok(());
+}
+
+/// 执行无结果集 SQL。
+pub fn exec(handle: Int, sql: &String) -> Result<Unit, Error> {
+    let native = require_db(handle)?;
+    if (sql.trim().len() == 0) {
+        return err(Error::new(pure::invalid_argument_message("sql is empty")));
+    }
+    let rc = backend::exec(native, sql);
+    if (rc != 0) {
+        return err(sqlite_error(native, rc));
+    }
+    return ok(());
+}
+
+/// 设置忙等待超时（毫秒；`< 0` 视为 0 立即返回）。
+pub fn busy_timeout(handle: Int, ms: Int) -> Result<Int, Error> {
+    let native = require_db(handle)?;
+    let rc = backend::busy_timeout(native, ms);
+    if (rc != 0) {
+        return err(sqlite_error(native, rc));
+    }
+    return ok(ms);
+}
+
+/// 最近一次 SQL 修改的行数。
+pub fn changes(handle: Int) -> Result<Int, Error> {
+    let native = require_db(handle)?;
+    return ok(backend::changes(native));
+}
+
+/// 连接生命周期内的总修改行数。
+pub fn total_changes(handle: Int) -> Result<Int, Error> {
+    let native = require_db(handle)?;
+    return ok(backend::total_changes(native));
+}
+
+/// 最近一次插入的 rowid。
+pub fn last_insert_rowid(handle: Int) -> Result<Int, Error> {
+    let native = require_db(handle)?;
+    return ok(backend::last_insert_rowid(native));
+}
+
+/// 是否处于自动提交模式（true = 不在事务中）。
+pub fn is_autocommit(handle: Int) -> Result<Bool, Error> {
+    let native = require_db(handle)?;
+    let v = backend::get_autocommit(native);
+    return ok(v != 0);
+}
+
+/// 最近一次错误的错误消息。
+pub fn error_message(handle: Int) -> Result<String, Error> {
+    let native = require_db(handle)?;
+    return ok(backend::errmsg(native));
+}
+
+/// 最近一次错误的主结果码。
+pub fn error_code(handle: Int) -> Result<Int, Error> {
+    let native = require_db(handle)?;
+    return ok(backend::errcode(native));
+}
+
+/// SQLite 库版本字符串。
+pub fn libversion() -> String {
+    return backend::libversion();
+}
+
+/// SQLite 库版本号。
+pub fn libversion_number() -> Int {
+    return backend::libversion_number();
+}

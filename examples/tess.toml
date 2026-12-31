@@ -1,0 +1,9 @@
+[package]
+name = "tess_sqlite_examples"
+version = "0.1.0"
+
+[build]
+plugin-mode = "static"
+
+[plugins.tess_sqlite]
+tlb = "libs/tess.sqlite.0.1.0.tlb"

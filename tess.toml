@@ -1,0 +1,77 @@
+[package]
+name = "tess_sqlite"
+version = "0.1.0"
+
+[lib]
+kind = "cdylib"
+root = "src/sqlite/tess.sqlite.tess"
+abi = "c"
+abi-version = 1
+
+[lib.exports]
+package_name = { symbol = "tess_sqlite_package_name" }
+package_version = { symbol = "tess_sqlite_package_version" }
+package_platform = { symbol = "tess_sqlite_package_platform" }
+libversion = { symbol = "tess_sqlite_libversion" }
+libversion_number = { symbol = "tess_sqlite_libversion_number" }
+default_busy_timeout_ms = { symbol = "tess_sqlite_default_busy_timeout_ms" }
+is_error_kind = { symbol = "tess_sqlite_is_error_kind" }
+is_closed = { symbol = "tess_sqlite_is_closed" }
+is_invalid_argument = { symbol = "tess_sqlite_is_invalid_argument" }
+is_constraint = { symbol = "tess_sqlite_is_constraint" }
+is_busy = { symbol = "tess_sqlite_is_busy" }
+is_locked = { symbol = "tess_sqlite_is_locked" }
+is_read_only = { symbol = "tess_sqlite_is_read_only" }
+is_io = { symbol = "tess_sqlite_is_io" }
+is_full = { symbol = "tess_sqlite_is_full" }
+is_out_of_memory = { symbol = "tess_sqlite_is_out_of_memory" }
+is_sqlite = { symbol = "tess_sqlite_is_sqlite" }
+string_to_bytes = { symbol = "tess_sqlite_string_to_bytes" }
+bytes_to_string = { symbol = "tess_sqlite_bytes_to_string" }
+open = { symbol = "tess_sqlite_open" }
+open_memory = { symbol = "tess_sqlite_open_memory" }
+open_with_flags = { symbol = "tess_sqlite_open_with_flags" }
+open_read_only = { symbol = "tess_sqlite_open_read_only" }
+close = { symbol = "tess_sqlite_close" }
+exec = { symbol = "tess_sqlite_exec" }
+busy_timeout = { symbol = "tess_sqlite_busy_timeout" }
+changes = { symbol = "tess_sqlite_changes" }
+total_changes = { symbol = "tess_sqlite_total_changes" }
+last_insert_rowid = { symbol = "tess_sqlite_last_insert_rowid" }
+is_autocommit = { symbol = "tess_sqlite_is_autocommit" }
+error_message = { symbol = "tess_sqlite_error_message" }
+error_code = { symbol = "tess_sqlite_error_code" }
+prepare = { symbol = "tess_sqlite_prepare" }
+finalize = { symbol = "tess_sqlite_finalize" }
+reset = { symbol = "tess_sqlite_reset" }
+clear_bindings = { symbol = "tess_sqlite_clear_bindings" }
+bind_int = { symbol = "tess_sqlite_bind_int" }
+bind_double = { symbol = "tess_sqlite_bind_double" }
+bind_text = { symbol = "tess_sqlite_bind_text" }
+bind_blob = { symbol = "tess_sqlite_bind_blob" }
+bind_null = { symbol = "tess_sqlite_bind_null" }
+step = { symbol = "tess_sqlite_step" }
+execute = { symbol = "tess_sqlite_execute" }
+column_count = { symbol = "tess_sqlite_column_count" }
+column_type = { symbol = "tess_sqlite_column_type" }
+column_name = { symbol = "tess_sqlite_column_name" }
+column_int = { symbol = "tess_sqlite_column_int" }
+column_double = { symbol = "tess_sqlite_column_double" }
+column_text = { symbol = "tess_sqlite_column_text" }
+column_text_any = { symbol = "tess_sqlite_column_text_any" }
+column_bytes = { symbol = "tess_sqlite_column_bytes" }
+column_is_null = { symbol = "tess_sqlite_column_is_null" }
+tx_begin = { symbol = "tess_sqlite_tx_begin" }
+tx_begin_immediate = { symbol = "tess_sqlite_tx_begin_immediate" }
+tx_commit = { symbol = "tess_sqlite_tx_commit" }
+tx_rollback = { symbol = "tess_sqlite_tx_rollback" }
+tx_savepoint = { symbol = "tess_sqlite_tx_savepoint" }
+tx_rollback_to = { symbol = "tess_sqlite_tx_rollback_to" }
+tx_release = { symbol = "tess_sqlite_tx_release" }
+valid_savepoint_name = { symbol = "tess_sqlite_valid_savepoint_name" }
+
+[build]
+plugin-mode = "static"
+
+[plugins.tess_sqlite]
+tlb = "dist/tess.sqlite.0.1.0.tlb"

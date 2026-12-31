@@ -1,0 +1,331 @@
+// Tess.Sqlite 语句封装层（prepare / bind / step / reset / finalize / 列读取）
+//
+// 语句句柄控制块布局（同 db 控制块）：
+//   [0] native  sqlite3_stmt* 指针
+//   [8] kind    HANDLE_KIND_STMT
+//   [16] db     所属连接句柄（用于取错误消息）
+//   [24] open   1 = 有效，0 = 已关闭
+//   [32] cols   列数缓存（prepare 后写入）
+//   [40] stepped 是否已经 step
+// 语句句柄隶属连接：连接关闭后（或语句已 finalize）再使用得到 `closed:` / `invalid argument:` 错误。
+
+import "win.tess" as backend;
+import "sqlite.tess" as pure;
+import "db.tess" as db;
+
+/// 语句句柄标题（错误消息用）。
+const STMT_LABEL: String = "statement";
+
+/// 校验语句句柄：返回原生 `sqlite3_stmt*` 指针，同时校验所属连接仍有效。
+pub fn require_stmt(handle: Int) -> Result<Int, Error> {
+    if (handle <= 0) {
+        return err(Error::new(pure::closed_message(STMT_LABEL)));
+    }
+    let kind = pure::load_ptr(handle, pure::HANDLE_OFF_KIND);
+    let stmt_kind: Int = pure::HANDLE_KIND_STMT;
+    if (kind != stmt_kind) {
+        return err(Error::new(pure::invalid_argument_message("invalid handle")));
+    }
+    let open_flag = pure::load_ptr(handle, pure::HANDLE_OFF_OPEN);
+    if (open_flag == 0) {
+        return err(Error::new(pure::closed_message(STMT_LABEL)));
+    }
+    let native = pure::load_ptr(handle, pure::HANDLE_OFF_NATIVE);
+    if (native == 0) {
+        return err(Error::new(pure::closed_message(STMT_LABEL)));
+    }
+    let owner = pure::load_ptr(handle, pure::HANDLE_OFF_DB);
+    if (owner != 0) {
+        let owner_check = db::require_db(owner);
+        match (owner_check) {
+            case ok(_) => {}
+            case err(e) => {
+                return err(Error::new(pure::closed_message(STMT_LABEL)));
+            }
+        }
+    }
+    return ok(native);
+}
+
+/// 语句所属连接的原生指针（用于取错误消息与 `sqlite3_changes`）。
+fn stmt_owner_native(handle: Int) -> Int {
+    let owner = pure::load_ptr(handle, pure::HANDLE_OFF_DB);
+    if (owner == 0) {
+        return 0;
+    }
+    let check = db::require_db(owner);
+    match (check) {
+        case ok(native) => {
+            return native;
+        }
+        case err(_) => {
+            return 0;
+        }
+    }
+}
+
+/// 构造语句错误（优先用连接错误消息，连接不可用时退回上下文消息）。
+pub fn stmt_error(handle: Int, code: Int, context: String) -> Error {
+    let native = stmt_owner_native(handle);
+    if (native != 0) {
+        return Error::new(pure::code_error_message(code, backend::errmsg(native)));
+    }
+    return Error::new(pure::context_error_message(code, context));
+}
+
+/// 准备语句：返回语句句柄。
+pub fn prepare(handle: Int, sql: &String) -> Result<Int, Error> {
+    let native_db = db::require_db(handle)?;
+    if (sql.trim().len() == 0) {
+        return err(Error::new(pure::invalid_argument_message("sql is empty")));
+    }
+    let slot = backend::alloc_zero(8);
+    if (slot == 0) {
+        return err(Error::new(pure::out_of_memory_message()));
+    }
+    pure::store_ptr(slot, 0, 0);
+    let rc = backend::prepare_v2(native_db, sql, slot);
+    let native_stmt = pure::load_ptr(slot, 0);
+    backend::free_mem(slot);
+    if (rc != 0) {
+        let text = backend::errmsg(native_db);
+        let msg = pure::code_error_message(rc, text);
+        if (native_stmt != 0) {
+            let ignored = backend::finalize(native_stmt);
+        }
+        return err(Error::new(msg));
+    }
+    if (native_stmt == 0) {
+        return err(Error::new(pure::context_error_message(pure::SQLITE_ERROR, "prepare returned no statement")));
+    }
+    let block = backend::alloc_zero(pure::HANDLE_SIZE);
+    if (block == 0) {
+        let ignored = backend::finalize(native_stmt);
+        return err(Error::new(pure::out_of_memory_message()));
+    }
+    pure::store_ptr(block, pure::HANDLE_OFF_NATIVE, native_stmt);
+    pure::store_ptr(block, pure::HANDLE_OFF_KIND, pure::HANDLE_KIND_STMT);
+    pure::store_ptr(block, pure::HANDLE_OFF_DB, handle);
+    pure::store_ptr(block, pure::HANDLE_OFF_OPEN, 1);
+    pure::store_ptr(block, pure::HANDLE_OFF_COLS, backend::column_count(native_stmt));
+    pure::store_ptr(block, pure::HANDLE_OFF_STEPPED, 0);
+    return ok(block);
+}
+
+/// 终结语句句柄（释放原生语句与控制块；重复关闭返回 `closed:` 错误）。
+pub fn finalize(handle: Int) -> Result<Unit, Error> {
+    let native = require_stmt(handle)?;
+    let rc = backend::finalize(native);
+    pure::store_ptr(handle, pure::HANDLE_OFF_OPEN, 0);
+    pure::store_ptr(handle, pure::HANDLE_OFF_NATIVE, 0);
+    backend::free_mem(handle);
+    if (rc != 0) {
+        return err(Error::new(pure::context_error_message(rc, "finalize failed")));
+    }
+    return ok(());
+}
+
+/// 复位语句（保留已有绑定，清除步进状态）。
+pub fn reset(handle: Int) -> Result<Unit, Error> {
+    let native = require_stmt(handle)?;
+    let rc = backend::reset(native);
+    pure::store_ptr(handle, pure::HANDLE_OFF_STEPPED, 0);
+    if (rc != 0) {
+        return err(stmt_error(handle, rc, "reset failed"));
+    }
+    return ok(());
+}
+
+/// 清除全部绑定。
+pub fn clear_bindings(handle: Int) -> Result<Unit, Error> {
+    let native = require_stmt(handle)?;
+    let rc = backend::clear_bindings(native);
+    if (rc != 0) {
+        return err(stmt_error(handle, rc, "clear bindings failed"));
+    }
+    return ok(());
+}
+
+fn checked_index(handle: Int, index: Int) -> Result<Int, Error> {
+    if (index < 1) {
+        return err(Error::new(pure::invalid_argument_message(format("bind index {} must be >= 1", index))));
+    }
+    let open_flag = pure::load_ptr(handle, pure::HANDLE_OFF_OPEN);
+    if (open_flag == 0) {
+        return err(Error::new(pure::closed_message(STMT_LABEL)));
+    }
+    return ok(index);
+}
+
+/// 绑定整数。
+pub fn bind_int(handle: Int, index: Int, value: Int) -> Result<Unit, Error> {
+    let native = require_stmt(handle)?;
+    let idx = checked_index(handle, index)?;
+    let rc = backend::bind_int64(native, idx, value);
+    if (rc != 0) {
+        return err(stmt_error(handle, rc, "bind int failed"));
+    }
+    return ok(());
+}
+
+/// 绑定浮点数。
+pub fn bind_double(handle: Int, index: Int, value: Float64) -> Result<Unit, Error> {
+    let native = require_stmt(handle)?;
+    let idx = checked_index(handle, index)?;
+    let rc = backend::bind_double(native, idx, value);
+    if (rc != 0) {
+        return err(stmt_error(handle, rc, "bind double failed"));
+    }
+    return ok(());
+}
+
+/// 绑定文本（UTF-8 字符串）。
+pub fn bind_text(handle: Int, index: Int, text: &String) -> Result<Unit, Error> {
+    let native = require_stmt(handle)?;
+    let idx = checked_index(handle, index)?;
+    let data = pure::string_to_bytes(text);
+    let rc = backend::bind_text(native, idx, &data);
+    if (rc != 0) {
+        return err(stmt_error(handle, rc, "bind text failed"));
+    }
+    return ok(());
+}
+
+/// 绑定 BLOB（字节数组）。
+pub fn bind_blob(handle: Int, index: Int, data: &[UInt8]) -> Result<Unit, Error> {
+    let native = require_stmt(handle)?;
+    let idx = checked_index(handle, index)?;
+    let rc = backend::bind_blob(native, idx, data);
+    if (rc != 0) {
+        return err(stmt_error(handle, rc, "bind blob failed"));
+    }
+    return ok(());
+}
+
+/// 绑定 NULL。
+pub fn bind_null(handle: Int, index: Int) -> Result<Unit, Error> {
+    let native = require_stmt(handle)?;
+    let idx = checked_index(handle, index)?;
+    let rc = backend::bind_null(native, idx);
+    if (rc != 0) {
+        return err(stmt_error(handle, rc, "bind null failed"));
+    }
+    return ok(());
+}
+
+/// 步进语句：`ok(true)` 表示有行可读（`SQLITE_ROW`），`ok(false)` 表示结束（`SQLITE_DONE`），
+/// 错误返回 `Result<Bool, Error>`。
+pub fn step(handle: Int) -> Result<Bool, Error> {
+    let native = require_stmt(handle)?;
+    let rc = backend::step(native);
+    if (pure::is_row_code(rc)) {
+        pure::store_ptr(handle, pure::HANDLE_OFF_STEPPED, 1);
+        return ok(true);
+    }
+    if (pure::is_done_code(rc)) {
+        pure::store_ptr(handle, pure::HANDLE_OFF_STEPPED, 0);
+        return ok(false);
+    }
+    return err(stmt_error(handle, rc, "step failed"));
+}
+
+/// 执行到结束（忽略行），返回修改行数（`sqlite3_changes`）。
+pub fn execute(handle: Int) -> Result<Int, Error> {
+    let native = require_stmt(handle)?;
+    var rc = backend::step(native);
+    while (pure::is_row_code(rc)) {
+        rc = backend::step(native);
+    }
+    if (!pure::is_done_code(rc)) {
+        return err(stmt_error(handle, rc, "execute failed"));
+    }
+    pure::store_ptr(handle, pure::HANDLE_OFF_STEPPED, 0);
+    let owner = stmt_owner_native(handle);
+    if (owner != 0) {
+        return ok(backend::changes(owner));
+    }
+    return ok(0);
+}
+
+// ---- 列读取 ----
+
+/// 结果列数。
+pub fn column_count(handle: Int) -> Result<Int, Error> {
+    let native = require_stmt(handle)?;
+    return ok(backend::column_count(native));
+}
+
+fn checked_column(handle: Int, col: Int) -> Result<Int, Error> {
+    let native = require_stmt(handle)?;
+    let cols = backend::column_count(native);
+    if (col < 0 || col >= cols) {
+        return err(Error::new(pure::invalid_argument_message(format("column index {} out of range (columns={})", col, cols))));
+    }
+    return ok(native);
+}
+
+/// 列类型（`COLUMN_TYPE_*`）。
+pub fn column_type(handle: Int, col: Int) -> Result<Int, Error> {
+    let native = checked_column(handle, col)?;
+    return ok(backend::column_type(native, col));
+}
+
+/// 列名。
+pub fn column_name(handle: Int, col: Int) -> Result<String, Error> {
+    let native = checked_column(handle, col)?;
+    return ok(backend::column_name(native, col));
+}
+
+/// 列整数（INTEGER 列；非整数列返回 SQLite 的整数转换结果）。
+pub fn column_int(handle: Int, col: Int) -> Result<Int, Error> {
+    let native = checked_column(handle, col)?;
+    return ok(backend::column_int64(native, col));
+}
+
+/// 列浮点。
+pub fn column_double(handle: Int, col: Int) -> Result<Float64, Error> {
+    let native = checked_column(handle, col)?;
+    return ok(backend::column_double(native, col));
+}
+
+/// 列文本（TEXT 列按 UTF-8 解码；NULL 列返回空串）。
+pub fn column_text(handle: Int, col: Int) -> Result<String, Error> {
+    let native = checked_column(handle, col)?;
+    let bytes = backend::column_text_bytes(native, col);
+    return ok(pure::bytes_to_string(&bytes));
+}
+
+/// 列 BLOB 的字节长度（NULL 列返回 0）。
+pub fn column_bytes(handle: Int, col: Int) -> Result<Int, Error> {
+    let native = checked_column(handle, col)?;
+    let bytes = backend::column_blob_bytes(native, col);
+    return ok(bytes.len());
+}
+
+/// 列 JSON 化文本（INTEGER/FLOAT/TEXT 直接转文本，NULL 返回空串）。
+pub fn column_text_any(handle: Int, col: Int) -> Result<String, Error> {
+    let native = checked_column(handle, col)?;
+    let kind = backend::column_type(native, col);
+    let t_null: Int = pure::COLUMN_TYPE_NULL;
+    let t_int: Int = pure::COLUMN_TYPE_INTEGER;
+    let t_float: Int = pure::COLUMN_TYPE_FLOAT;
+    if (kind == t_null) {
+        return ok("");
+    }
+    if (kind == t_int) {
+        return ok(format("{}", backend::column_int64(native, col)));
+    }
+    if (kind == t_float) {
+        return ok(format("{}", backend::column_double(native, col)));
+    }
+    let bytes = backend::column_text_bytes(native, col);
+    return ok(pure::bytes_to_string(&bytes));
+}
+
+/// 列是否为 NULL。
+pub fn column_is_null(handle: Int, col: Int) -> Result<Bool, Error> {
+    let native = checked_column(handle, col)?;
+    let kind = backend::column_type(native, col);
+    let t_null: Int = pure::COLUMN_TYPE_NULL;
+    return ok(kind == t_null);
+}
